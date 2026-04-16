@@ -214,6 +214,18 @@ def cmd_init(_args):
 
 # ── Entry point ───────────────────────────────────────────────────────────────
 def main():
+    # Pre-empt argparse for launcher subcommands so ALL arguments (including
+    # --help/-h) pass through to claude unmodified.
+    if len(sys.argv) >= 2 and sys.argv[1] in ("run-api", "run-pro"):
+        class _LaunchArgs:
+            claude_args = sys.argv[2:]
+            token = None
+        if sys.argv[1] == "run-api":
+            cmd_run_api(_LaunchArgs())
+        else:
+            cmd_run_pro(_LaunchArgs())
+        return  # unreachable after execvpe, but keeps linters happy
+
     parser = argparse.ArgumentParser(
         prog="ccmode",
         description="Toggle Claude Code between corporate API mode and Pro subscription.",
@@ -223,8 +235,8 @@ commands (default: toggle):
   toggle          toggle between api ↔ pro
   api  / set      activate API mode  (sets {TOKEN_VAR} + {BASE_URL_VAR})
   pro  / unset    activate Pro mode  (clears both vars)
-  run-api         launch claude directly in API mode   (no shell env change)
-  run-pro         launch claude directly in Pro mode   (no shell env change)
+  run-api         launch claude in API mode — all args forwarded, -h shows claude's help
+  run-pro         launch claude in Pro mode  — all args forwarded, -h shows claude's help
   status          show stored and live settings
   init            first-time setup — store token and base URL
 
@@ -255,37 +267,21 @@ shell integration (for toggle/api/pro/set/unset):
     sub.add_parser("status", help="Show stored and live settings")
     sub.add_parser("init",   help="First-time setup")
 
+    # add_help=False: these subcommands are pre-empted above; definitions here
+    # exist only so they appear in `ccmode --help` listing.
     p_run_api = sub.add_parser(
         "run-api",
-        help="Launch claude directly in API mode (does not alter shell env)",
-        description=(
-            "Launch the claude binary with API vars injected into its environment.\n"
-            "Your current shell environment is NOT modified.\n\n"
-            f"Sets: {TOKEN_VAR}, {BASE_URL_VAR} (if configured)\n\n"
-            "Extra arguments after -- are forwarded to claude verbatim.\n"
-            "Example: ccmode run-api -- --help"
-        ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        add_help=False,
+        help="Launch claude in API mode — all args forwarded, -h shows claude's help",
     )
     p_run_api.add_argument("--token", metavar="TOKEN",
                            help=f"Override {TOKEN_VAR} for this launch only")
-    p_run_api.add_argument("claude_args", nargs="*", metavar="CLAUDE_ARG",
-                           help="Arguments forwarded to claude (use -- to separate)")
 
-    p_run_pro = sub.add_parser(
+    sub.add_parser(
         "run-pro",
-        help="Launch claude directly in Pro subscription mode (does not alter shell env)",
-        description=(
-            "Launch the claude binary with API vars stripped from its environment.\n"
-            "Your current shell environment is NOT modified.\n\n"
-            f"Clears: {TOKEN_VAR}, {BASE_URL_VAR}\n\n"
-            "Extra arguments after -- are forwarded to claude verbatim.\n"
-            "Example: ccmode run-pro -- --help"
-        ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        add_help=False,
+        help="Launch claude in Pro subscription mode — all args forwarded, -h shows claude's help",
     )
-    p_run_pro.add_argument("claude_args", nargs="*", metavar="CLAUDE_ARG",
-                           help="Arguments forwarded to claude (use -- to separate)")
 
     args = parser.parse_args()
     {
