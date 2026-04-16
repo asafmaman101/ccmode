@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""
+ccmode — Toggle Claude Code between corporate API mode and Pro subscription mode.
+
+Two environment variables control which backend Claude Code uses:
+  ANTHROPIC_AUTH_TOKEN  — API token for corporate/direct API access
+  ANTHROPIC_BASE_URL    — Custom gateway URL (e.g. corporate proxy)
+
+When both are set  → API mode  (uses stored token + URL)
+When both are unset → Pro mode  (Claude Code uses your subscription login)
+
+Because a subprocess cannot modify its parent shell, this script emits
+shell commands to stdout and expects to be wrapped in a zsh function:
+
+  ccmode() { eval "$($HOME/bin/ccmode "$@" 2>/dev/tty)" }
+
+Add that line to ~/.zshrc, then `source ~/.zshrc`.
+"""
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+# ── Config paths ──────────────────────────────────────────────────────────────
+CONFIG_DIR   = Path.home() / ".config" / "ccmode"
+STATE_FILE   = CONFIG_DIR / "state"
+TOKEN_FILE   = CONFIG_DIR / "token"       # chmod 600
+BASE_URL_FILE = CONFIG_DIR / "base_url"
+
+MODE_API = "api"
+MODE_PRO = "pro"
+
+TOKEN_VAR   = "ANTHROPIC_AUTH_TOKEN"
+BASE_URL_VAR = "ANTHROPIC_BASE_URL"
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+def eprint(*args, **kwargs):
+    """Print to stderr (shown to user; not captured by eval)."""
+    print(*args, file=sys.stderr, **kwargs)
+
+
+def mask(value: str) -> str:
+    if not value:
+        return "(not set)"
+    if len(value) <= 8:
+        return "***"
+    return value[:6] + "…" + value[-4:]
+
+
+def get_state() -> str:
+    if STATE_FILE.exists():
+        return STATE_FILE.read_text().strip()
+    # Infer from live environment if state file is missing
+    return MODE_API if os.environ.get(TOKEN_VAR) else MODE_PRO
+
+
+def save_state(mode: str):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text(mode)
+
+
+def load_token() -> str:
+    return TOKEN_FILE.read_text().strip() if TOKEN_FILE.exists() else ""
+
+
+def load_base_url() -> str:
+    return BASE_URL_FILE.read_text().strip() if BASE_URL_FILE.exists() else ""
+
+
+def store_token(value: str):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    TOKEN_FILE.write_text(value)
+    TOKEN_FILE.chmod(0o600)
+
+
+def store_base_url(value: str):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    if value:
+        BASE_URL_FILE.write_text(value)
+    elif BASE_URL_FILE.exists():
+        BASE_URL_FILE.unlink()
+
+
+# ── Mode activation ───────────────────────────────────────────────────────────
+def activate_api(token: str | None = None):
+    """Emit shell commands that export the API vars, then save state."""
+    t = token or load_token()
+    if not t:
+        eprint("Error: no token stored. Run `ccmode init` first.")
+        sys.exit(1)
+    url = load_base_url()
+    save_state(MODE_API)
+    # stdout → captured by eval() in the shell wrapper
+    print(f"export {TOKEN_VAR}={t!r}")
+    if url:
+        print(f"export {BASE_URL_VAR}={url!r}")
+    else:
+        print(f"unset {BASE_URL_VAR} 2>/dev/null; true")
+    # stderr → shown directly to the terminal via 2>/dev/tty in the wrapper
+    eprint(f"→ API mode  ({TOKEN_VAR}={mask(t)}" + (f"  {BASE_URL_VAR}={url}" if url else "") + ")")
+
+
+def activate_pro():
+    """Emit shell commands that unset the API vars, then save state."""
+    save_state(MODE_PRO)
+    print(f"unset {TOKEN_VAR} 2>/dev/null; true")
+    print(f"unset {BASE_URL_VAR} 2>/dev/null; true")
+    eprint("→ Pro subscription mode  (API vars cleared)")
+
+
+# ── Sub-commands ──────────────────────────────────────────────────────────────
+def cmd_toggle(_args):
+    if get_state() == MODE_API:
+        activate_pro()
+    else:
+        activate_api()
+
+
+def cmd_api(args):
+    activate_api(token=getattr(args, "token", None))
+
+
+def cmd_pro(_args):
+    activate_pro()
+
+
+def cmd_status(_args):
+    state    = get_state()
+    stored_t = load_token()
+    stored_u = load_base_url()
+    live_t   = os.environ.get(TOKEN_VAR, "")
+    live_u   = os.environ.get(BASE_URL_VAR, "")
+
+    col = 20
+    eprint(f"{'Stored mode:':<{col}} {state}")
+    eprint(f"{'Live mode:':<{col}} {'api' if live_t else 'pro'}")
+    eprint(f"{'Stored token:':<{col}} {mask(stored_t)}")
+    eprint(f"{'Live token:':<{col}} {mask(live_t)}")
+    eprint(f"{'Stored base URL:':<{col}} {stored_u or '(not set)'}")
+    eprint(f"{'Live base URL:':<{col}} {live_u or '(not set)'}")
+
+
+def cmd_run_api(args):
+    """Launch claude directly with API vars injected — no shell env change."""
+    token = getattr(args, "token", None) or load_token()
+    if not token:
+        eprint("Error: no token stored. Run `ccmode init` first.")
+        sys.exit(1)
+    url = load_base_url()
+    env = os.environ.copy()
+    env[TOKEN_VAR] = token
+    if url:
+        env[BASE_URL_VAR] = url
+    else:
+        env.pop(BASE_URL_VAR, None)
+    eprint(f"Launching claude in API mode  ({TOKEN_VAR}={mask(token)}" +
+           (f"  {BASE_URL_VAR}={url}" if url else "") + ")")
+    claude_argv = ["claude"] + (args.claude_args or [])
+    os.execvpe("claude", claude_argv, env)
+
+
+def cmd_run_pro(args):
+    """Launch claude directly with API vars stripped — uses Pro subscription."""
+    env = os.environ.copy()
+    env.pop(TOKEN_VAR, None)
+    env.pop(BASE_URL_VAR, None)
+    eprint("Launching claude in Pro subscription mode")
+    claude_argv = ["claude"] + (args.claude_args or [])
+    os.execvpe("claude", claude_argv, env)
+
+
+def cmd_init(_args):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+
+    # ── Token ────────────────────────────────────────────────────────────────
+    existing_t = load_token() or os.environ.get(TOKEN_VAR, "")
+    if existing_t:
+        eprint(f"Existing token detected: {mask(existing_t)}")
+        keep = input("Keep it? [Y/n]: ").strip().lower()
+        token = existing_t if keep in ("", "y", "yes") else input(f"{TOKEN_VAR}: ").strip()
+    else:
+        token = input(f"{TOKEN_VAR}: ").strip()
+
+    if not token:
+        eprint("Aborted — no token provided.")
+        sys.exit(1)
+    store_token(token)
+    eprint(f"Token saved  ({mask(token)})")
+
+    # ── Base URL ─────────────────────────────────────────────────────────────
+    existing_u = load_base_url() or os.environ.get(BASE_URL_VAR, "")
+    prompt_u   = f"ANTHROPIC_BASE_URL [{existing_u or 'blank = use Anthropic default'}]: "
+    new_url    = input(prompt_u).strip()
+    url        = new_url if new_url else existing_u
+    store_base_url(url)
+    if url:
+        eprint(f"Base URL saved: {url}")
+    else:
+        eprint("Base URL: using Anthropic default (not stored)")
+
+    # ── Shell integration hint ────────────────────────────────────────────────
+    bin_path = Path.home() / "bin" / "ccmode"
+    eprint()
+    eprint("─" * 64)
+    eprint("Add this function to ~/.zshrc so ccmode affects your shell:")
+    eprint()
+    eprint(f'  ccmode() {{ eval "$({bin_path} "$@" 2>/dev/tty)" }}')
+    eprint()
+    eprint("Then:  source ~/.zshrc")
+    eprint("─" * 64)
+
+
+# ── Entry point ───────────────────────────────────────────────────────────────
+def main():
+    parser = argparse.ArgumentParser(
+        prog="ccmode",
+        description="Toggle Claude Code between corporate API mode and Pro subscription.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=f"""\
+commands (default: toggle):
+  toggle          toggle between api ↔ pro
+  api  / set      activate API mode  (sets {TOKEN_VAR} + {BASE_URL_VAR})
+  pro  / unset    activate Pro mode  (clears both vars)
+  run-api         launch claude directly in API mode   (no shell env change)
+  run-pro         launch claude directly in Pro mode   (no shell env change)
+  status          show stored and live settings
+  init            first-time setup — store token and base URL
+
+shell integration (for toggle/api/pro/set/unset):
+  These subcommands emit eval-able shell commands to stdout.
+  Wrap the binary in a zsh function so your shell picks up the changes:
+
+    ccmode() {{ eval "$({Path.home() / 'bin' / 'ccmode'} "$@" 2>/dev/tty)" }}
+
+  run-api / run-pro do NOT need the wrapper — they launch claude directly.
+""",
+    )
+
+    sub = parser.add_subparsers(dest="command")
+    sub.add_parser("toggle", help="Toggle api ↔ pro (default)")
+
+    p_api = sub.add_parser("api", help="Activate API mode")
+    p_api.add_argument("--token", metavar="TOKEN",
+                       help=f"Override {TOKEN_VAR} for this call only")
+
+    sub.add_parser("pro",   help="Activate Pro subscription mode")
+
+    p_set = sub.add_parser("set",   help="Alias for 'api'")
+    p_set.add_argument("--token", metavar="TOKEN",
+                       help=f"Override {TOKEN_VAR} for this call only")
+
+    sub.add_parser("unset",  help="Alias for 'pro'")
+    sub.add_parser("status", help="Show stored and live settings")
+    sub.add_parser("init",   help="First-time setup")
+
+    p_run_api = sub.add_parser(
+        "run-api",
+        help="Launch claude directly in API mode (does not alter shell env)",
+        description=(
+            "Launch the claude binary with API vars injected into its environment.\n"
+            "Your current shell environment is NOT modified.\n\n"
+            f"Sets: {TOKEN_VAR}, {BASE_URL_VAR} (if configured)\n\n"
+            "Extra arguments after -- are forwarded to claude verbatim.\n"
+            "Example: ccmode run-api -- --help"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_run_api.add_argument("--token", metavar="TOKEN",
+                           help=f"Override {TOKEN_VAR} for this launch only")
+    p_run_api.add_argument("claude_args", nargs="*", metavar="CLAUDE_ARG",
+                           help="Arguments forwarded to claude (use -- to separate)")
+
+    p_run_pro = sub.add_parser(
+        "run-pro",
+        help="Launch claude directly in Pro subscription mode (does not alter shell env)",
+        description=(
+            "Launch the claude binary with API vars stripped from its environment.\n"
+            "Your current shell environment is NOT modified.\n\n"
+            f"Clears: {TOKEN_VAR}, {BASE_URL_VAR}\n\n"
+            "Extra arguments after -- are forwarded to claude verbatim.\n"
+            "Example: ccmode run-pro -- --help"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_run_pro.add_argument("claude_args", nargs="*", metavar="CLAUDE_ARG",
+                           help="Arguments forwarded to claude (use -- to separate)")
+
+    args = parser.parse_args()
+    {
+        "toggle":  cmd_toggle,
+        "api":     cmd_api,
+        "set":     cmd_api,
+        "pro":     cmd_pro,
+        "unset":   cmd_pro,
+        "status":  cmd_status,
+        "init":    cmd_init,
+        "run-api": cmd_run_api,
+        "run-pro": cmd_run_pro,
+    }.get(args.command or "toggle", cmd_toggle)(args)
+
+
+if __name__ == "__main__":
+    main()
